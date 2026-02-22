@@ -1,0 +1,940 @@
+use crate::{
+    audio::{AudioEngine, RodioEngine},
+    lrc::{
+        current_lyric_index, current_lyric_line, load_lrc_file, matching_lrc_path, write_lrc_file,
+    },
+    model::{PlaybackStatus, UiState},
+};
+use gpui::{
+    App, AppContext as _, Application, Bounds, Context, Entity, InteractiveElement as _,
+    IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseUpEvent, ParentElement as _, Render,
+    Styled as _, Subscription, SystemMenuType, Window, WindowBounds, WindowOptions, actions, div,
+    prelude::FluentBuilder as _, px, relative, size,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable, Root, StyledExt as _,
+    button::{Button, ButtonVariants},
+    h_flex,
+    slider::{Slider, SliderEvent, SliderState},
+    v_flex,
+};
+use rfd::FileDialog;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const MISSING_LRC_TEXT: &str = "No lyrics file found";
+const END_SNAP_EPSILON: Duration = Duration::from_millis(150);
+const RETIME_LOCK_DURATION: Duration = Duration::from_millis(700);
+
+actions!(lyrsync, [Quit]);
+
+pub fn run() {
+    Application::new().run(|cx: &mut App| {
+        gpui_component::init(cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus(vec![Menu {
+            name: "lyrsync".into(),
+            items: vec![
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit", Quit),
+            ],
+        }]);
+
+        let bounds = Bounds::centered(None, size(px(760.0), px(480.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            |window, cx| {
+                let view = cx.new(|cx| PlayerApp::new(window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        )
+        .expect("failed to open main window");
+
+        cx.activate(true);
+    });
+}
+
+pub struct PlayerApp {
+    audio: Option<Box<dyn AudioEngine>>,
+    ui: UiState,
+    progress_slider: Entity<SliderState>,
+    retime_slider: Entity<SliderState>,
+    status_text: String,
+    loaded_lrc_path: Option<PathBuf>,
+    current_lyric_index: Option<usize>,
+    retime_locked_index: Option<usize>,
+    retime_lock_until: Option<Instant>,
+    playback_anchor_position: Duration,
+    playback_started_at: Option<Instant>,
+    seek_drag_active: bool,
+    seek_started_from_end: bool,
+    pending_seek_target: Option<Duration>,
+    last_slider_fraction: f32,
+    last_retime_fraction: f32,
+    ignore_slider_events: bool,
+    ignore_retime_slider_events: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PlayerApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let progress_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.001)
+                .default_value(0.0)
+        });
+        let retime_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.001)
+                .default_value(0.0)
+        });
+
+        let mut this = Self {
+            audio: None,
+            ui: UiState::default(),
+            progress_slider: progress_slider.clone(),
+            retime_slider: retime_slider.clone(),
+            status_text: String::new(),
+            loaded_lrc_path: None,
+            current_lyric_index: None,
+            retime_locked_index: None,
+            retime_lock_until: None,
+            playback_anchor_position: Duration::ZERO,
+            playback_started_at: None,
+            seek_drag_active: false,
+            seek_started_from_end: false,
+            pending_seek_target: None,
+            last_slider_fraction: -1.0,
+            last_retime_fraction: -1.0,
+            ignore_slider_events: false,
+            ignore_retime_slider_events: false,
+            _subscriptions: Vec::new(),
+        };
+
+        match RodioEngine::new() {
+            Ok(engine) => {
+                this.audio = Some(Box::new(engine));
+            }
+            Err(err) => {
+                this.status_text = format!("Audio engine init failed: {err}");
+            }
+        }
+
+        let slider_subscription = cx.subscribe_in(
+            &progress_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                this.on_slider_event(event, window, cx);
+            },
+        );
+        this._subscriptions.push(slider_subscription);
+        let retime_slider_subscription = cx.subscribe_in(
+            &retime_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                this.on_retime_slider_event(event, window, cx);
+            },
+        );
+        this._subscriptions.push(retime_slider_subscription);
+
+        this
+    }
+
+    fn refresh_playback_from_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_retime_lock();
+
+        let Some(track_duration) = self.ui.track.as_ref().map(|track| track.duration) else {
+            return;
+        };
+
+        if self.seek_drag_active {
+            self.sync_current_lyric();
+            self.update_retime_slider_from_current_line(window, cx);
+            return;
+        }
+
+        if matches!(self.ui.status, PlaybackStatus::Playing) {
+            let clamped_position = self.current_clock_position();
+
+            let should_finish = !track_duration.is_zero()
+                && track_duration.saturating_sub(clamped_position) <= END_SNAP_EPSILON
+                && self
+                    .audio
+                    .as_ref()
+                    .map(|audio| !audio.is_playing())
+                    .unwrap_or(true);
+
+            if should_finish {
+                self.ui.status = PlaybackStatus::Paused;
+                self.playback_anchor_position = track_duration;
+                self.playback_started_at = None;
+                self.ui.position = track_duration;
+            } else {
+                self.ui.position = clamped_position;
+                window.request_animation_frame();
+            }
+        }
+
+        self.sync_current_lyric();
+        self.update_slider_from_position(window, cx);
+        self.update_retime_slider_from_current_line(window, cx);
+    }
+
+    fn current_clock_position(&self) -> Duration {
+        let elapsed = match self.ui.status {
+            PlaybackStatus::Playing => self
+                .playback_started_at
+                .map(|started_at| started_at.elapsed())
+                .unwrap_or_default(),
+            PlaybackStatus::Stopped | PlaybackStatus::Paused => Duration::ZERO,
+        };
+
+        let raw = self.playback_anchor_position.saturating_add(elapsed);
+        self.clamp_to_track_duration(raw)
+    }
+
+    fn restart_playback_clock_from(&mut self, position: Duration) {
+        self.playback_anchor_position = self.clamp_to_track_duration(position);
+        self.playback_started_at = Some(Instant::now());
+    }
+
+    fn stop_playback_clock_at(&mut self, position: Duration) {
+        self.playback_anchor_position = self.clamp_to_track_duration(position);
+        self.playback_started_at = None;
+    }
+
+    fn pick_and_load_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let file = FileDialog::new()
+            .add_filter("M4A Audio", &["m4a"])
+            .pick_file();
+
+        if let Some(path) = file {
+            self.load_track(path, window, cx);
+        }
+    }
+
+    fn load_track(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !is_supported_audio_file(&path) {
+            self.status_text = "Only .m4a files are supported".to_string();
+            cx.notify();
+            return;
+        }
+
+        let Some(audio) = self.audio.as_mut() else {
+            self.status_text = "Audio engine is not available".to_string();
+            cx.notify();
+            return;
+        };
+
+        match audio.load(&path) {
+            Ok(track) => {
+                self.ui.track = Some(track);
+                self.ui.position = Duration::ZERO;
+                self.ui.status = PlaybackStatus::Playing;
+                self.seek_drag_active = false;
+                self.seek_started_from_end = false;
+                self.pending_seek_target = None;
+                self.retime_locked_index = None;
+                self.retime_lock_until = None;
+                self.restart_playback_clock_from(Duration::ZERO);
+                self.status_text.clear();
+
+                self.load_lyrics_for_path(&path);
+                self.sync_current_lyric();
+                self.update_slider_from_position(window, cx);
+                self.update_retime_slider_from_current_line(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.ui = UiState::default();
+                self.loaded_lrc_path = None;
+                self.current_lyric_index = None;
+                self.seek_drag_active = false;
+                self.seek_started_from_end = false;
+                self.pending_seek_target = None;
+                self.retime_locked_index = None;
+                self.retime_lock_until = None;
+                self.playback_anchor_position = Duration::ZERO;
+                self.playback_started_at = None;
+                self.status_text = format!("Audio load failed: {err}");
+                self.update_slider_from_position(window, cx);
+                self.update_retime_slider_from_current_line(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn load_lyrics_for_path(&mut self, audio_path: &Path) {
+        let lrc_path = matching_lrc_path(audio_path);
+
+        if !lrc_path.exists() {
+            self.ui.lyrics.clear();
+            self.loaded_lrc_path = None;
+            self.current_lyric_index = None;
+            self.retime_locked_index = None;
+            self.retime_lock_until = None;
+            self.ui.current_lyric = MISSING_LRC_TEXT.to_string();
+            return;
+        }
+
+        match load_lrc_file(&lrc_path) {
+            Ok(cues) => {
+                self.ui.lyrics = cues;
+                self.loaded_lrc_path = Some(lrc_path);
+                self.current_lyric_index = None;
+                self.retime_locked_index = None;
+                self.retime_lock_until = None;
+                self.ui.current_lyric = String::new();
+            }
+            Err(err) => {
+                self.ui.lyrics.clear();
+                self.loaded_lrc_path = None;
+                self.current_lyric_index = None;
+                self.retime_locked_index = None;
+                self.retime_lock_until = None;
+                self.ui.current_lyric.clear();
+                self.status_text = format!("LRC parse failed: {err}");
+            }
+        }
+    }
+
+    fn on_slider_event(
+        &mut self,
+        event: &SliderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ignore_slider_events {
+            return;
+        }
+        let SliderEvent::Change(value) = event;
+        let fraction = value.end().clamp(0.0, 1.0) as f64;
+        self.preview_seek_to_fraction(fraction, window, cx);
+    }
+
+    fn on_retime_slider_event(
+        &mut self,
+        event: &SliderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ignore_retime_slider_events {
+            return;
+        }
+
+        let SliderEvent::Change(value) = event;
+        let fraction = value.end().clamp(0.0, 1.0) as f64;
+        self.retime_current_lyric_to_fraction(fraction, window, cx);
+    }
+
+    fn preview_seek_to_fraction(
+        &mut self,
+        fraction: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track_duration) = self.ui.track.as_ref().map(|track| track.duration) else {
+            return;
+        };
+
+        if track_duration.is_zero() {
+            return;
+        }
+
+        let target = track_duration.mul_f64(fraction.clamp(0.0, 1.0));
+        if !self.seek_drag_active {
+            self.seek_started_from_end = self.is_at_track_end(self.ui.position, track_duration);
+        }
+        self.seek_drag_active = true;
+        self.pending_seek_target = Some(target);
+        self.ui.position = self.clamp_to_track_duration(target);
+        self.sync_current_lyric();
+        self.update_retime_slider_from_current_line(window, cx);
+        cx.notify();
+    }
+
+    fn on_mouse_up_anywhere(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_pending_seek(window, cx);
+    }
+
+    fn commit_pending_seek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.seek_drag_active {
+            return;
+        }
+
+        self.seek_drag_active = false;
+        let seek_started_from_end = std::mem::take(&mut self.seek_started_from_end);
+        let Some(target) = self.pending_seek_target.take() else {
+            return;
+        };
+
+        let should_be_playing = matches!(self.ui.status, PlaybackStatus::Playing);
+
+        self.ui.seek_in_progress = true;
+        let seek_result = if seek_started_from_end {
+            self.reload_source_and_seek(target, should_be_playing)
+        } else {
+            self.seek_existing_source(target)
+        };
+
+        match seek_result {
+            Ok(()) => {
+                self.ui.position = self.clamp_to_track_duration(target);
+                if should_be_playing {
+                    self.restart_playback_clock_from(self.ui.position);
+                } else {
+                    self.stop_playback_clock_at(self.ui.position);
+                }
+                self.status_text.clear();
+                self.sync_current_lyric();
+            }
+            Err(err) => {
+                self.status_text = format!("Seek failed: {err}");
+            }
+        }
+        self.ui.seek_in_progress = false;
+
+        self.update_slider_from_position(window, cx);
+        self.update_retime_slider_from_current_line(window, cx);
+        cx.notify();
+    }
+
+    fn seek_existing_source(&mut self, target: Duration) -> Result<(), String> {
+        let Some(audio) = self.audio.as_mut() else {
+            return Err("Audio engine is not available".to_string());
+        };
+
+        audio
+            .seek(target)
+            .map_err(|err| format!("Seek failed: {err}"))
+    }
+
+    fn reload_source_and_seek(
+        &mut self,
+        target: Duration,
+        resume_playing: bool,
+    ) -> Result<(), String> {
+        let Some(path) = self.ui.track.as_ref().map(|track| track.path.clone()) else {
+            return Err("No track loaded".to_string());
+        };
+        let Some(audio) = self.audio.as_mut() else {
+            return Err("Audio engine is not available".to_string());
+        };
+
+        let track = audio
+            .load(&path)
+            .map_err(|err| format!("Audio reload failed: {err}"))?;
+        self.ui.track = Some(track);
+
+        audio
+            .seek(target)
+            .map_err(|err| format!("Seek failed: {err}"))?;
+        if !resume_playing {
+            audio
+                .pause()
+                .map_err(|err| format!("Playback error: {err}"))?;
+        }
+
+        Ok(())
+    }
+
+    fn retime_current_lyric_to_fraction(
+        &mut self,
+        fraction: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track_duration) = self.ui.track.as_ref().map(|track| track.duration) else {
+            return;
+        };
+        if track_duration.is_zero() {
+            return;
+        }
+
+        let Some(current_index) = self.effective_retime_index() else {
+            return;
+        };
+        if current_index >= self.ui.lyrics.len() {
+            return;
+        }
+
+        let Some(lrc_path) = self.loaded_lrc_path.clone() else {
+            self.status_text = "No writable .lrc file is loaded".to_string();
+            cx.notify();
+            return;
+        };
+
+        let mut updated_cues = self.ui.lyrics.clone();
+        let target = track_duration.mul_f64(fraction.clamp(0.0, 1.0));
+        let edited_text = updated_cues[current_index].text.clone();
+        updated_cues[current_index].ts = target;
+        updated_cues.sort_by_key(|cue| cue.ts);
+        let edited_new_index = updated_cues
+            .iter()
+            .position(|cue| cue.ts == target && cue.text == edited_text)
+            .or_else(|| current_lyric_index(&updated_cues, self.ui.position));
+
+        match write_lrc_file(&lrc_path, &updated_cues) {
+            Ok(()) => {
+                self.ui.lyrics = updated_cues;
+                self.retime_locked_index = edited_new_index;
+                self.retime_lock_until = Some(Instant::now() + RETIME_LOCK_DURATION);
+                self.status_text.clear();
+                self.sync_current_lyric();
+                self.update_retime_slider_from_current_line(window, cx);
+            }
+            Err(err) => {
+                self.status_text = format!("LRC write failed: {err}");
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn toggle_playback(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.track.is_none() {
+            return;
+        }
+
+        let Some(audio) = self.audio.as_mut() else {
+            self.status_text = "Audio engine is not available".to_string();
+            cx.notify();
+            return;
+        };
+
+        let result = if matches!(self.ui.status, PlaybackStatus::Playing) {
+            audio.pause()
+        } else {
+            audio.play()
+        };
+
+        match result {
+            Ok(()) => {
+                if matches!(self.ui.status, PlaybackStatus::Playing) {
+                    let paused_at = self.current_clock_position();
+                    self.ui.status = PlaybackStatus::Paused;
+                    self.stop_playback_clock_at(paused_at);
+                    self.ui.position = paused_at;
+                } else {
+                    self.ui.status = PlaybackStatus::Playing;
+                    self.restart_playback_clock_from(self.ui.position);
+                }
+            }
+            Err(err) => {
+                self.status_text = format!("Playback error: {err}");
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn sync_current_lyric(&mut self) {
+        if self.ui.lyrics.is_empty() {
+            self.current_lyric_index = None;
+            self.retime_locked_index = None;
+            self.retime_lock_until = None;
+            if self.ui.current_lyric != MISSING_LRC_TEXT {
+                self.ui.current_lyric.clear();
+            }
+            return;
+        }
+
+        self.current_lyric_index = current_lyric_index(&self.ui.lyrics, self.ui.position);
+        self.ui.current_lyric = current_lyric_line(&self.ui.lyrics, self.ui.position)
+            .unwrap_or("")
+            .to_string();
+    }
+
+    fn update_slider_from_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fraction = self.progress_fraction() as f32;
+        if (fraction - self.last_slider_fraction).abs() < f32::EPSILON {
+            return;
+        }
+
+        self.last_slider_fraction = fraction;
+        self.ignore_slider_events = true;
+        self.progress_slider
+            .update(cx, |slider, cx| slider.set_value(fraction, window, cx));
+        self.ignore_slider_events = false;
+    }
+
+    fn update_retime_slider_from_current_line(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fraction = self.retime_fraction() as f32;
+        if (fraction - self.last_retime_fraction).abs() < f32::EPSILON {
+            return;
+        }
+
+        self.last_retime_fraction = fraction;
+        self.ignore_retime_slider_events = true;
+        self.retime_slider
+            .update(cx, |slider, cx| slider.set_value(fraction, window, cx));
+        self.ignore_retime_slider_events = false;
+    }
+
+    fn progress_fraction(&self) -> f64 {
+        let Some(track) = self.ui.track.as_ref() else {
+            return 0.0;
+        };
+
+        if track.duration.is_zero() {
+            0.0
+        } else {
+            (self.ui.position.as_secs_f64() / track.duration.as_secs_f64()).clamp(0.0, 1.0)
+        }
+    }
+
+    fn retime_fraction(&self) -> f64 {
+        let Some(track) = self.ui.track.as_ref() else {
+            return 0.0;
+        };
+
+        if track.duration.is_zero() {
+            return 0.0;
+        }
+
+        let cue_ts = self.current_lyric_timestamp();
+        (cue_ts.as_secs_f64() / track.duration.as_secs_f64()).clamp(0.0, 1.0)
+    }
+
+    fn current_lyric_timestamp(&self) -> Duration {
+        self.effective_retime_index()
+            .and_then(|idx| self.ui.lyrics.get(idx))
+            .map(|cue| cue.ts)
+            .unwrap_or_default()
+    }
+
+    fn can_edit_current_lyric_ts(&self) -> bool {
+        let has_known_duration = self
+            .ui
+            .track
+            .as_ref()
+            .map(|track| !track.duration.is_zero())
+            .unwrap_or(false);
+
+        has_known_duration
+            && self.loaded_lrc_path.is_some()
+            && self.effective_retime_index().is_some()
+            && !self.ui.lyrics.is_empty()
+    }
+
+    fn next_lyric_index(&self) -> Option<usize> {
+        if self.ui.lyrics.is_empty() {
+            return None;
+        }
+
+        match self.current_lyric_index {
+            Some(idx) => (idx + 1 < self.ui.lyrics.len()).then_some(idx + 1),
+            None => Some(0),
+        }
+    }
+
+    fn next_lyric_text(&self) -> String {
+        self.next_lyric_index()
+            .and_then(|idx| self.ui.lyrics.get(idx))
+            .map(|cue| cue.text.clone())
+            .unwrap_or_else(|| " ".to_string())
+    }
+
+    fn lyric_transition_progress_fraction(&self) -> f32 {
+        let cues = &self.ui.lyrics;
+        if cues.is_empty() {
+            return 0.0;
+        }
+
+        let position = self.ui.position;
+        match (self.current_lyric_index, self.next_lyric_index()) {
+            (Some(current_idx), Some(next_idx)) => {
+                let start = cues[current_idx].ts;
+                let end = cues[next_idx].ts;
+                progress_between_timestamps(position, start, end)
+            }
+            (None, Some(next_idx)) => {
+                let end = cues[next_idx].ts;
+                progress_between_timestamps(position, Duration::ZERO, end)
+            }
+            (Some(_), None) => 1.0,
+            (None, None) => 0.0,
+        }
+    }
+
+    fn effective_retime_index(&self) -> Option<usize> {
+        let idx = if self.is_retime_lock_active() {
+            self.retime_locked_index.or(self.current_lyric_index)
+        } else {
+            self.current_lyric_index
+        }?;
+
+        (idx < self.ui.lyrics.len()).then_some(idx)
+    }
+
+    fn is_retime_lock_active(&self) -> bool {
+        self.retime_lock_until
+            .is_some_and(|until| Instant::now() <= until)
+    }
+
+    fn refresh_retime_lock(&mut self) {
+        if !self.is_retime_lock_active() {
+            self.retime_locked_index = None;
+            self.retime_lock_until = None;
+        }
+    }
+
+    fn is_at_track_end(&self, position: Duration, duration: Duration) -> bool {
+        !duration.is_zero() && duration.saturating_sub(position) <= END_SNAP_EPSILON
+    }
+
+    fn clamp_to_track_duration(&self, position: Duration) -> Duration {
+        let Some(track) = self.ui.track.as_ref() else {
+            return Duration::ZERO;
+        };
+
+        if track.duration.is_zero() {
+            position
+        } else {
+            std::cmp::min(position, track.duration)
+        }
+    }
+}
+
+impl Render for PlayerApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_playback_from_clock(window, cx);
+
+        let has_track = self.ui.track.is_some();
+        let file_name = self
+            .ui
+            .track
+            .as_ref()
+            .map(|track| track.display_name.clone())
+            .unwrap_or_else(|| "No file loaded".to_string());
+
+        let total_duration = self
+            .ui
+            .track
+            .as_ref()
+            .map(|track| track.duration)
+            .unwrap_or_default();
+        let retime_position = self.current_lyric_timestamp();
+        let can_retime = self.can_edit_current_lyric_ts();
+        let next_lyric_line = self.next_lyric_text();
+        let lyric_transition_progress = self.lyric_transition_progress_fraction().clamp(0.0, 1.0);
+
+        let play_pause_label = if matches!(self.ui.status, PlaybackStatus::Playing) {
+            "Pause"
+        } else {
+            "Play"
+        };
+
+        let lyric_line = if self.ui.current_lyric.is_empty() {
+            " ".to_string()
+        } else {
+            self.ui.current_lyric.clone()
+        };
+
+        v_flex()
+            .size_full()
+            .p_6()
+            .gap_4()
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up_anywhere))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_anywhere))
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .child(Button::new("open-file").primary().label("Open").on_click(
+                        cx.listener(|this, _, window, cx| this.pick_and_load_file(window, cx)),
+                    ))
+                    .child(div().flex_1().text_sm().child(file_name)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        Slider::new(&self.progress_slider)
+                            .disabled(!has_track)
+                            .w_full(),
+                    )
+                    .child(
+                        div()
+                            .w(px(132.0))
+                            .text_right()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(format!(
+                                "{} / {}",
+                                format_duration_with_millis(self.ui.position),
+                                format_duration(total_duration)
+                            )),
+                    ),
+            )
+            .child(
+                h_flex().w_full().gap_3().child(
+                    Button::new("play-pause")
+                        .label(play_pause_label)
+                        .disabled(!has_track)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_playback(window, cx)),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .p_6()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_center()
+                    .text_xl()
+                    .font_semibold()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_center()
+                                    .text_xl()
+                                    .font_semibold()
+                                    .child(lyric_line),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_center()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(next_lyric_line),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().border.opacity(0.35))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(lyric_transition_progress))
+                                            .rounded_full()
+                                            .bg(cx.theme().foreground.opacity(0.5)),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        Slider::new(&self.retime_slider)
+                            .disabled(!can_retime)
+                            .w_full(),
+                    )
+                    .child(
+                        div()
+                            .w(px(132.0))
+                            .text_right()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(format!(
+                                "{} / {}",
+                                format_duration_with_millis(retime_position),
+                                format_duration(total_duration)
+                            )),
+                    ),
+            )
+            .when(!self.status_text.is_empty(), |this: gpui::Div| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.status_text.clone()),
+                )
+            })
+    }
+}
+
+fn is_supported_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("m4a"))
+        .unwrap_or(false)
+}
+
+fn format_duration(duration: Duration) -> String {
+    let total_secs = duration.as_secs();
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+fn format_duration_with_millis(duration: Duration) -> String {
+    let total_secs = duration.as_secs();
+    let millis = duration.subsec_millis();
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
+    } else {
+        format!("{minutes:02}:{seconds:02}.{millis:03}")
+    }
+}
+
+fn progress_between_timestamps(position: Duration, start: Duration, end: Duration) -> f32 {
+    if end <= start {
+        return 1.0;
+    }
+
+    let pos_ms = position.as_secs_f64();
+    let start_ms = start.as_secs_f64();
+    let end_ms = end.as_secs_f64();
+    let span = end_ms - start_ms;
+    if span <= f64::EPSILON {
+        return 1.0;
+    }
+
+    ((pos_ms - start_ms) / span).clamp(0.0, 1.0) as f32
+}
