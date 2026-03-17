@@ -18,6 +18,8 @@ pub trait AudioEngine {
     fn position(&self) -> Duration;
     fn duration(&self) -> Option<Duration>;
     fn is_playing(&self) -> bool;
+    fn volume(&self) -> f32;
+    fn set_volume(&mut self, volume: f32) -> Result<()>;
 }
 
 #[derive(Debug, Error)]
@@ -139,6 +141,15 @@ impl AudioEngine for RodioEngine {
 
     fn is_playing(&self) -> bool {
         !self.player.empty() && !self.player.is_paused()
+    }
+
+    fn volume(&self) -> f32 {
+        self.player.volume()
+    }
+
+    fn set_volume(&mut self, volume: f32) -> Result<()> {
+        self.player.set_volume(volume.clamp(0.0, 1.0));
+        Ok(())
     }
 }
 

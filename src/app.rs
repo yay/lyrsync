@@ -5,21 +5,25 @@ use crate::{
     },
     model::{PlaybackStatus, UiState},
 };
+use anyhow::Result;
 use gpui::{
-    App, AppContext as _, Application, Bounds, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseUpEvent, ParentElement as _, Render,
-    Styled as _, Subscription, SystemMenuType, Window, WindowBounds, WindowOptions, actions, div,
-    prelude::FluentBuilder as _, px, relative, size,
+    App, AppContext as _, Application, AssetSource, Bounds, Context, Entity,
+    InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseUpEvent,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, SystemMenuType, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::FluentBuilder as _, px, relative, size,
+    svg,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable, Root, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
-    slider::{Slider, SliderEvent, SliderState},
+    slider::{Slider, SliderEvent, SliderScale, SliderState},
     v_flex,
 };
 use rfd::FileDialog;
 use std::{
+    borrow::Cow,
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -27,11 +31,26 @@ use std::{
 const MISSING_LRC_TEXT: &str = "No lyrics file found";
 const END_SNAP_EPSILON: Duration = Duration::from_millis(150);
 const RETIME_LOCK_DURATION: Duration = Duration::from_millis(700);
+const MIN_LOG_VOLUME: f32 = 0.001;
+const MAX_VOLUME: f32 = 1.0;
+const VOLUME_ICON_SVG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/volume.svg");
 
 actions!(lyrsync, [Quit]);
 
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        fs::read(path).map(Cow::Owned).map(Some).map_err(Into::into)
+    }
+
+    fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+        Ok(vec![])
+    }
+}
+
 pub fn run() {
-    Application::new().run(|cx: &mut App| {
+    Application::new().with_assets(Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
@@ -69,11 +88,13 @@ pub struct PlayerApp {
     ui: UiState,
     progress_slider: Entity<SliderState>,
     retime_slider: Entity<SliderState>,
+    volume_slider: Entity<SliderState>,
     status_text: String,
     loaded_lrc_path: Option<PathBuf>,
     current_lyric_index: Option<usize>,
     retime_locked_index: Option<usize>,
     retime_lock_until: Option<Instant>,
+    volume: f32,
     playback_anchor_position: Duration,
     playback_started_at: Option<Instant>,
     seek_drag_active: bool,
@@ -81,8 +102,10 @@ pub struct PlayerApp {
     pending_seek_target: Option<Duration>,
     last_slider_fraction: f32,
     last_retime_fraction: f32,
+    last_volume_fraction: f32,
     ignore_slider_events: bool,
     ignore_retime_slider_events: bool,
+    ignore_volume_slider_events: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -102,17 +125,27 @@ impl PlayerApp {
                 .step(0.001)
                 .default_value(0.0)
         });
+        let volume_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_LOG_VOLUME)
+                .max(MAX_VOLUME)
+                .step(0.001)
+                .scale(SliderScale::Logarithmic)
+                .default_value(MAX_VOLUME)
+        });
 
         let mut this = Self {
             audio: None,
             ui: UiState::default(),
             progress_slider: progress_slider.clone(),
             retime_slider: retime_slider.clone(),
+            volume_slider: volume_slider.clone(),
             status_text: String::new(),
             loaded_lrc_path: None,
             current_lyric_index: None,
             retime_locked_index: None,
             retime_lock_until: None,
+            volume: MAX_VOLUME,
             playback_anchor_position: Duration::ZERO,
             playback_started_at: None,
             seek_drag_active: false,
@@ -120,13 +153,17 @@ impl PlayerApp {
             pending_seek_target: None,
             last_slider_fraction: -1.0,
             last_retime_fraction: -1.0,
+            last_volume_fraction: -1.0,
             ignore_slider_events: false,
             ignore_retime_slider_events: false,
+            ignore_volume_slider_events: false,
             _subscriptions: Vec::new(),
         };
 
         match RodioEngine::new() {
-            Ok(engine) => {
+            Ok(mut engine) => {
+                this.volume = engine.volume().clamp(MIN_LOG_VOLUME, MAX_VOLUME);
+                let _ = engine.set_volume(this.volume);
                 this.audio = Some(Box::new(engine));
             }
             Err(err) => {
@@ -150,6 +187,15 @@ impl PlayerApp {
             },
         );
         this._subscriptions.push(retime_slider_subscription);
+        let volume_slider_subscription = cx.subscribe_in(
+            &volume_slider,
+            window,
+            |this, _, event: &SliderEvent, _, cx| {
+                this.on_volume_slider_event(event, cx);
+            },
+        );
+        this._subscriptions.push(volume_slider_subscription);
+        this.update_volume_slider(window, cx);
 
         this
     }
@@ -351,6 +397,15 @@ impl PlayerApp {
         let SliderEvent::Change(value) = event;
         let fraction = value.end().clamp(0.0, 1.0) as f64;
         self.retime_current_lyric_to_fraction(fraction, window, cx);
+    }
+
+    fn on_volume_slider_event(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
+        if self.ignore_volume_slider_events {
+            return;
+        }
+
+        let SliderEvent::Change(value) = event;
+        self.set_volume_level(value.end().clamp(MIN_LOG_VOLUME, MAX_VOLUME), cx);
     }
 
     fn preview_seek_to_fraction(
@@ -559,6 +614,18 @@ impl PlayerApp {
         cx.notify();
     }
 
+    fn set_volume_level(&mut self, level: f32, cx: &mut Context<Self>) {
+        self.volume = level.clamp(MIN_LOG_VOLUME, MAX_VOLUME);
+
+        if let Some(audio) = self.audio.as_mut() {
+            if let Err(err) = audio.set_volume(self.volume) {
+                self.status_text = format!("Volume error: {err}");
+            }
+        }
+
+        cx.notify();
+    }
+
     fn sync_current_lyric(&mut self) {
         if self.ui.lyrics.is_empty() {
             self.current_lyric_index = None;
@@ -604,6 +671,19 @@ impl PlayerApp {
         self.retime_slider
             .update(cx, |slider, cx| slider.set_value(fraction, window, cx));
         self.ignore_retime_slider_events = false;
+    }
+
+    fn update_volume_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let level = self.volume.clamp(MIN_LOG_VOLUME, MAX_VOLUME);
+        if (level - self.last_volume_fraction).abs() < f32::EPSILON {
+            return;
+        }
+
+        self.last_volume_fraction = level;
+        self.ignore_volume_slider_events = true;
+        self.volume_slider
+            .update(cx, |slider, cx| slider.set_value(level, window, cx));
+        self.ignore_volume_slider_events = false;
     }
 
     fn progress_fraction(&self) -> f64 {
@@ -749,10 +829,16 @@ impl Render for PlayerApp {
             .as_ref()
             .map(|track| track.duration)
             .unwrap_or_default();
+        let can_adjust_volume = self.audio.is_some();
         let retime_position = self.current_lyric_timestamp();
         let can_retime = self.can_edit_current_lyric_ts();
         let next_lyric_line = self.next_lyric_text();
         let lyric_transition_progress = self.lyric_transition_progress_fraction().clamp(0.0, 1.0);
+        let volume_icon_color = if self.volume <= MIN_LOG_VOLUME {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().foreground
+        };
 
         let play_pause_label = if matches!(self.ui.status, PlaybackStatus::Playing) {
             "Pause"
@@ -836,14 +922,38 @@ impl Render for PlayerApp {
                             ),
                     )
                     .child(
-                        h_flex().w_full().gap_3().child(
-                            Button::new("play-pause")
-                                .label(play_pause_label)
-                                .disabled(!has_track)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_playback(window, cx)
-                                })),
-                        ),
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                Button::new("play-pause")
+                                    .label(play_pause_label)
+                                    .disabled(!has_track)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_playback(window, cx)
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_shrink_0().child(
+                                            svg()
+                                                .path(VOLUME_ICON_SVG)
+                                                .size_4()
+                                                .text_color(volume_icon_color),
+                                        ),
+                                    )
+                                    .child(
+                                        Slider::new(&self.volume_slider)
+                                            .disabled(!can_adjust_volume)
+                                            .w(px(120.0)),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
