@@ -12,7 +12,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable, Root, StyledExt as _,
+    ActiveTheme as _, Disableable, Root, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
     slider::{Slider, SliderEvent, SliderState},
@@ -45,9 +45,12 @@ pub fn run() {
         }]);
 
         let bounds = Bounds::centered(None, size(px(760.0), px(480.0)), cx);
+        let mut titlebar = TitleBar::title_bar_options();
+        titlebar.title = Some("lyrsync".into());
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(titlebar),
                 ..Default::default()
             },
             |window, cx| {
@@ -214,6 +217,16 @@ impl PlayerApp {
         self.playback_started_at = None;
     }
 
+    fn sync_window_title(&self, window: &mut Window) {
+        let title = self
+            .ui
+            .track
+            .as_ref()
+            .map(|track| format!("lyrsync - {}", track.display_name))
+            .unwrap_or_else(|| "lyrsync".to_string());
+        window.set_window_title(&title);
+    }
+
     fn pick_and_load_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let file = FileDialog::new()
             .add_filter("M4A Audio", &["m4a"])
@@ -252,6 +265,7 @@ impl PlayerApp {
 
                 self.load_lyrics_for_path(&path);
                 self.sync_current_lyric();
+                self.sync_window_title(window);
                 self.update_slider_from_position(window, cx);
                 self.update_retime_slider_from_current_line(window, cx);
                 cx.notify();
@@ -268,6 +282,7 @@ impl PlayerApp {
                 self.playback_anchor_position = Duration::ZERO;
                 self.playback_started_at = None;
                 self.status_text = format!("Audio load failed: {err}");
+                self.sync_window_title(window);
                 self.update_slider_from_position(window, cx);
                 self.update_retime_slider_from_current_line(window, cx);
                 cx.notify();
@@ -753,139 +768,172 @@ impl Render for PlayerApp {
 
         v_flex()
             .size_full()
-            .p_6()
-            .gap_4()
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up_anywhere))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_anywhere))
             .bg(cx.theme().background)
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
-                    .child(Button::new("open-file").primary().label("Open").on_click(
-                        cx.listener(|this, _, window, cx| this.pick_and_load_file(window, cx)),
-                    ))
-                    .child(div().flex_1().text_sm().child(file_name)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        Slider::new(&self.progress_slider)
-                            .disabled(!has_track)
-                            .w_full(),
-                    )
-                    .child(
-                        div()
-                            .w(px(132.0))
-                            .text_right()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .child(format!(
-                                "{} / {}",
-                                format_duration_with_millis(self.ui.position),
-                                format_duration(total_duration)
-                            )),
-                    ),
-            )
-            .child(
-                h_flex().w_full().gap_3().child(
-                    Button::new("play-pause")
-                        .label(play_pause_label)
-                        .disabled(!has_track)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_playback(window, cx)),
+                TitleBar::new().child(
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .font_semibold()
+                                .child("lyrsync"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(file_name),
+                        )
+                        .child(
+                            Button::new("open-file-titlebar")
+                                .ghost()
+                                .compact()
+                                .label("Open")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_and_load_file(window, cx)
+                                })),
                         ),
                 ),
             )
             .child(
-                div()
+                v_flex()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .p_6()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_center()
-                    .text_xl()
-                    .font_semibold()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
+                    .px_6()
+                    .pt_4()
+                    .pb_6()
+                    .gap_4()
                     .child(
-                        v_flex()
+                        h_flex()
                             .w_full()
-                            .h_full()
-                            .items_center()
-                            .justify_center()
                             .gap_3()
+                            .items_center()
                             .child(
-                                div()
-                                    .w_full()
-                                    .text_center()
-                                    .text_xl()
-                                    .font_semibold()
-                                    .child(lyric_line),
+                                Slider::new(&self.progress_slider)
+                                    .disabled(!has_track)
+                                    .w_full(),
                             )
                             .child(
                                 div()
-                                    .w_full()
-                                    .text_center()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(next_lyric_line),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(cx.theme().border.opacity(0.35))
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(lyric_transition_progress))
-                                            .rounded_full()
-                                            .bg(cx.theme().foreground.opacity(0.5)),
-                                    ),
+                                    .w(px(132.0))
+                                    .text_right()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(format!(
+                                        "{} / {}",
+                                        format_duration_with_millis(self.ui.position),
+                                        format_duration(total_duration)
+                                    )),
                             ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
+                    )
                     .child(
-                        Slider::new(&self.retime_slider)
-                            .disabled(!can_retime)
-                            .w_full(),
+                        h_flex().w_full().gap_3().child(
+                            Button::new("play-pause")
+                                .label(play_pause_label)
+                                .disabled(!has_track)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_playback(window, cx)
+                                })),
+                        ),
                     )
                     .child(
                         div()
-                            .w(px(132.0))
-                            .text_right()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .child(format!(
-                                "{} / {}",
-                                format_duration_with_millis(retime_position),
-                                format_duration(total_duration)
-                            )),
-                    ),
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .p_6()
+                            .flex()
+                            .overflow_hidden()
+                            .items_center()
+                            .justify_center()
+                            .text_center()
+                            .text_xl()
+                            .font_semibold()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .h_full()
+                                    .min_h_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_xl()
+                                            .font_semibold()
+                                            .child(lyric_line),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(next_lyric_line),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(cx.theme().border.opacity(0.35))
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(lyric_transition_progress))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().foreground.opacity(0.5)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                Slider::new(&self.retime_slider)
+                                    .disabled(!can_retime)
+                                    .w_full(),
+                            )
+                            .child(
+                                div()
+                                    .w(px(132.0))
+                                    .text_right()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(format!(
+                                        "{} / {}",
+                                        format_duration_with_millis(retime_position),
+                                        format_duration(total_duration)
+                                    )),
+                            ),
+                    )
+                    .when(!self.status_text.is_empty(), |this: gpui::Div| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(self.status_text.clone()),
+                        )
+                    }),
             )
-            .when(!self.status_text.is_empty(), |this: gpui::Div| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.status_text.clone()),
-                )
-            })
     }
 }
 
