@@ -31,8 +31,12 @@ use std::{
 const MISSING_LRC_TEXT: &str = "No lyrics file found";
 const END_SNAP_EPSILON: Duration = Duration::from_millis(150);
 const RETIME_LOCK_DURATION: Duration = Duration::from_millis(700);
-const MIN_LOG_VOLUME: f32 = 0.001;
+// GPUI's logarithmic slider requires a strictly positive minimum, so we keep a
+// small floor in the UI and translate the minimum bucket to true mute below.
+const MIN_LOG_VOLUME: f32 = 0.005;
 const MAX_VOLUME: f32 = 1.0;
+// A fine step avoids a wide silent region near the left edge of the log slider.
+const VOLUME_STEP: f32 = 0.0001;
 const VOLUME_ICON_SVG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/volume.svg");
 
 actions!(lyrsync, [Quit]);
@@ -129,7 +133,7 @@ impl PlayerApp {
             SliderState::new()
                 .min(MIN_LOG_VOLUME)
                 .max(MAX_VOLUME)
-                .step(0.001)
+                .step(VOLUME_STEP)
                 .scale(SliderScale::Logarithmic)
                 .default_value(MAX_VOLUME)
         });
@@ -616,9 +620,16 @@ impl PlayerApp {
 
     fn set_volume_level(&mut self, level: f32, cx: &mut Context<Self>) {
         self.volume = level.clamp(MIN_LOG_VOLUME, MAX_VOLUME);
+        // Treat only the minimum quantized bucket as mute so the far-left thumb
+        // position is silent without collapsing a larger portion of the slider.
+        let applied_volume = if self.volume <= MIN_LOG_VOLUME + (VOLUME_STEP / 2.0) {
+            0.0
+        } else {
+            self.volume
+        };
 
         if let Some(audio) = self.audio.as_mut() {
-            if let Err(err) = audio.set_volume(self.volume) {
+            if let Err(err) = audio.set_volume(applied_volume) {
                 self.status_text = format!("Volume error: {err}");
             }
         }
