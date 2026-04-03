@@ -1,9 +1,10 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapturableProcess {
-    pub audio_object_id: u32,
+    pub audio_object_id: Option<u32>,
     pub pid: i32,
     pub name: String,
     pub bundle_id: Option<String>,
+    pub is_running_output: bool,
 }
 
 impl CapturableProcess {
@@ -13,6 +14,18 @@ impl CapturableProcess {
                 format!("{} ({bundle_id}, pid {})", self.name, self.pid)
             }
             _ => format!("{} (pid {})", self.name, self.pid),
+        }
+    }
+
+    pub fn is_capturable(&self) -> bool {
+        self.is_running_output && self.audio_object_id.is_some()
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        if self.is_capturable() {
+            "Active audio"
+        } else {
+            "Running"
         }
     }
 }
@@ -27,6 +40,7 @@ mod imp {
         traits::{DeviceTrait, HostTrait, StreamTrait},
     };
     use objc2::{AnyThread, rc::Retained, runtime::NSObjectProtocol, sel};
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
     use objc2_core_audio::{
         AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
         AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap,
@@ -46,7 +60,7 @@ mod imp {
     };
     use objc2_foundation::{NSArray, NSNumber, NSString};
     use std::{
-        collections::HashSet,
+        collections::HashMap,
         ffi::{CStr, c_void},
         mem::MaybeUninit,
         path::{Path, PathBuf},
@@ -64,6 +78,13 @@ mod imp {
 
     impl CaptureSession {
         pub fn start(process: &CapturableProcess, output_path: PathBuf) -> Result<Self> {
+            if !process.is_capturable() {
+                return Err(anyhow!(
+                    "{} is running but not currently producing audio",
+                    process.display_label()
+                ));
+            }
+
             let tap_device = ProcessTapDevice::create(process)?;
             let device = find_aggregate_device(&tap_device.aggregate_device_name)?;
             let config = select_input_config(&device)?;
@@ -110,63 +131,145 @@ mod imp {
     }
 
     pub fn list_capturable_processes() -> Result<Vec<CapturableProcess>> {
+        let mut processes_by_pid = list_running_apps()?
+            .into_iter()
+            .map(|process| (process.pid, process))
+            .collect::<HashMap<_, _>>();
+
+        for active_process in list_active_audio_processes()? {
+            match processes_by_pid.get_mut(&active_process.pid) {
+                Some(process) => merge_process(process, active_process),
+                None => {
+                    processes_by_pid.insert(active_process.pid, active_process);
+                }
+            }
+        }
+
+        let mut processes = processes_by_pid.into_values().collect::<Vec<_>>();
+        processes.sort_by(|left, right| {
+            right
+                .is_capturable()
+                .cmp(&left.is_capturable())
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+                .then_with(|| left.pid.cmp(&right.pid))
+        });
+
+        Ok(processes)
+    }
+
+    fn list_active_audio_processes() -> Result<Vec<CapturableProcess>> {
         let process_ids = get_object_id_list(
             kAudioObjectSystemObject as u32,
             kAudioHardwarePropertyProcessObjectList,
         )?;
 
-        let mut seen = HashSet::new();
-        let mut processes = process_ids
-            .into_iter()
-            .filter_map(|audio_object_id| {
-                let running_output =
-                    get_u32_property(audio_object_id, kAudioProcessPropertyIsRunningOutput)
-                        .ok()
-                        .unwrap_or_default()
-                        != 0;
-                if !running_output {
-                    return None;
-                }
-
-                let pid = get_u32_property(audio_object_id, kAudioProcessPropertyPID)
+        let mut processes_by_pid = HashMap::new();
+        for process in process_ids.into_iter().filter_map(|audio_object_id| {
+            let running_output =
+                get_u32_property(audio_object_id, kAudioProcessPropertyIsRunningOutput)
                     .ok()
-                    .map(|pid| pid as i32)?;
-                if pid <= 0 {
-                    return None;
-                }
+                    .unwrap_or_default()
+                    != 0;
+            if !running_output {
+                return None;
+            }
 
-                let bundle_id = get_string_property(audio_object_id, kAudioProcessPropertyBundleID)
-                    .ok()
-                    .flatten();
-                let name = get_string_property(audio_object_id, kAudioObjectPropertyName)
-                    .ok()
-                    .flatten()
-                    .filter(|name| !name.trim().is_empty())
-                    .or_else(|| bundle_id.clone())
-                    .unwrap_or_else(|| format!("Process {pid}"));
+            let pid = get_u32_property(audio_object_id, kAudioProcessPropertyPID)
+                .ok()
+                .map(|pid| pid as i32)?;
+            if pid <= 0 {
+                return None;
+            }
 
-                let dedupe_key = (pid, bundle_id.clone(), name.clone());
-                if !seen.insert(dedupe_key) {
-                    return None;
-                }
+            let bundle_id = get_string_property(audio_object_id, kAudioProcessPropertyBundleID)
+                .ok()
+                .flatten();
+            let name = get_string_property(audio_object_id, kAudioObjectPropertyName)
+                .ok()
+                .flatten()
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| bundle_id.clone())
+                .unwrap_or_else(|| format!("Process {pid}"));
 
-                Some(CapturableProcess {
-                    audio_object_id,
-                    pid,
-                    name,
-                    bundle_id,
-                })
+            Some(CapturableProcess {
+                audio_object_id: Some(audio_object_id),
+                pid,
+                name,
+                bundle_id,
+                is_running_output: true,
             })
-            .collect::<Vec<_>>();
+        }) {
+            match processes_by_pid.get_mut(&process.pid) {
+                Some(existing) => merge_process(existing, process),
+                None => {
+                    processes_by_pid.insert(process.pid, process);
+                }
+            }
+        }
 
-        processes.sort_by(|left, right| {
-            left.name
-                .to_lowercase()
-                .cmp(&right.name.to_lowercase())
-                .then_with(|| left.pid.cmp(&right.pid))
-        });
+        Ok(processes_by_pid.into_values().collect())
+    }
+
+    fn list_running_apps() -> Result<Vec<CapturableProcess>> {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let apps = workspace.runningApplications();
+        let mut processes = Vec::new();
+
+        for app in apps.iter() {
+            if app.isTerminated() {
+                continue;
+            }
+            if app.activationPolicy() == NSApplicationActivationPolicy::Prohibited {
+                continue;
+            }
+
+            let pid = app.processIdentifier();
+            if pid <= 0 {
+                continue;
+            }
+
+            let bundle_id = app
+                .bundleIdentifier()
+                .map(|bundle_id| bundle_id.to_string())
+                .filter(|bundle_id| !bundle_id.trim().is_empty());
+            let name = app
+                .localizedName()
+                .map(|name| name.to_string())
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| bundle_id.clone())
+                .unwrap_or_else(|| format!("Process {pid}"));
+
+            processes.push(CapturableProcess {
+                audio_object_id: None,
+                pid,
+                name,
+                bundle_id,
+                is_running_output: false,
+            });
+        }
 
         Ok(processes)
+    }
+
+    fn merge_process(target: &mut CapturableProcess, source: CapturableProcess) {
+        if target.audio_object_id.is_none() {
+            target.audio_object_id = source.audio_object_id;
+        }
+        target.is_running_output |= source.is_running_output;
+
+        if target.bundle_id.is_none() {
+            target.bundle_id = source.bundle_id.clone();
+        }
+
+        let target_is_fallback = is_fallback_process_name(&target.name, target.pid);
+        let source_is_fallback = is_fallback_process_name(&source.name, source.pid);
+        if target_is_fallback && !source_is_fallback {
+            target.name = source.name;
+        }
+    }
+
+    fn is_fallback_process_name(name: &str, pid: i32) -> bool {
+        name == format!("Process {pid}")
     }
 
     struct ProcessTapDevice {
@@ -177,6 +280,9 @@ mod imp {
 
     impl ProcessTapDevice {
         fn create(process: &CapturableProcess) -> Result<Self> {
+            let audio_object_id = process
+                .audio_object_id
+                .context("selected app is not currently producing audio")?;
             let unique_suffix = format!(
                 "{}-{}",
                 process.pid,
@@ -188,8 +294,7 @@ mod imp {
             let aggregate_device_name = format!("lyrsync capture {unique_suffix}");
             let aggregate_device_uid = format!("dev.openai.lyrsync.capture.{unique_suffix}");
 
-            let process_ids =
-                NSArray::from_retained_slice(&[NSNumber::new_u32(process.audio_object_id)]);
+            let process_ids = NSArray::from_retained_slice(&[NSNumber::new_u32(audio_object_id)]);
             let tap_description = unsafe {
                 CATapDescription::initStereoMixdownOfProcesses(
                     CATapDescription::alloc(),

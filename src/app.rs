@@ -94,7 +94,7 @@ pub fn run() {
 pub struct PlayerApp {
     audio: Option<Box<dyn AudioEngine>>,
     capture_processes: Vec<CapturableProcess>,
-    selected_capture_process_id: Option<u32>,
+    selected_capture_pid: Option<i32>,
     capture_session: Option<CaptureSession>,
     capture_status_text: String,
     open_file_dialog_pending: bool,
@@ -151,7 +151,7 @@ impl PlayerApp {
         let mut this = Self {
             audio: None,
             capture_processes: Vec::new(),
-            selected_capture_process_id: None,
+            selected_capture_pid: None,
             capture_session: None,
             capture_status_text: String::new(),
             open_file_dialog_pending: false,
@@ -419,46 +419,44 @@ impl PlayerApp {
         }
     }
 
+    fn reload_capture_processes(&mut self) -> Result<()> {
+        let processes = list_capturable_processes()?;
+        self.capture_processes = processes;
+        let still_selected = self
+            .selected_capture_pid
+            .and_then(|pid| {
+                self.capture_processes
+                    .iter()
+                    .find(|process| process.pid == pid)
+            })
+            .map(|process| process.pid);
+        self.selected_capture_pid =
+            still_selected.or_else(|| self.capture_processes.first().map(|process| process.pid));
+        self.capture_status_text.clear();
+        Ok(())
+    }
+
     fn refresh_capture_processes(&mut self, cx: &mut Context<Self>) {
-        match list_capturable_processes() {
-            Ok(processes) => {
-                self.capture_processes = processes;
-                let still_selected = self
-                    .selected_capture_process_id
-                    .and_then(|id| {
-                        self.capture_processes
-                            .iter()
-                            .find(|process| process.audio_object_id == id)
-                    })
-                    .map(|process| process.audio_object_id);
-                self.selected_capture_process_id = still_selected.or_else(|| {
-                    self.capture_processes
-                        .first()
-                        .map(|process| process.audio_object_id)
-                });
-                self.capture_status_text.clear();
-            }
-            Err(err) => {
-                self.capture_processes.clear();
-                self.selected_capture_process_id = None;
-                self.capture_status_text = format!("Capture process list failed: {err}");
-            }
+        if let Err(err) = self.reload_capture_processes() {
+            self.capture_processes.clear();
+            self.selected_capture_pid = None;
+            self.capture_status_text = format!("Capture process list failed: {err}");
         }
 
         cx.notify();
     }
 
-    fn select_capture_process(&mut self, process_id: u32, cx: &mut Context<Self>) {
-        self.selected_capture_process_id = Some(process_id);
+    fn select_capture_process(&mut self, pid: i32, cx: &mut Context<Self>) {
+        self.selected_capture_pid = Some(pid);
         self.capture_status_text.clear();
         cx.notify();
     }
 
     fn selected_capture_process(&self) -> Option<&CapturableProcess> {
-        let selected_id = self.selected_capture_process_id?;
+        let selected_pid = self.selected_capture_pid?;
         self.capture_processes
             .iter()
-            .find(|process| process.audio_object_id == selected_id)
+            .find(|process| process.pid == selected_pid)
     }
 
     fn toggle_capture_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -474,11 +472,39 @@ impl PlayerApp {
             return;
         }
 
-        let Some(process) = self.selected_capture_process().cloned() else {
-            self.capture_status_text = "Select an app with active audio output first".to_string();
+        let Some(selected_pid) = self.selected_capture_pid else {
+            self.capture_status_text = "Select a running app first".to_string();
             cx.notify();
             return;
         };
+
+        if let Err(err) = self.reload_capture_processes() {
+            self.capture_processes.clear();
+            self.selected_capture_pid = None;
+            self.capture_status_text = format!("Capture process list failed: {err}");
+            cx.notify();
+            return;
+        }
+
+        let Some(process) = self
+            .capture_processes
+            .iter()
+            .find(|process| process.pid == selected_pid)
+            .cloned()
+        else {
+            self.capture_status_text = "Selected app is no longer running".to_string();
+            cx.notify();
+            return;
+        };
+
+        if !process.is_capturable() {
+            self.capture_status_text = format!(
+                "{} is running but not currently producing audio. Start playback and try again.",
+                process.name
+            );
+            cx.notify();
+            return;
+        }
 
         let suggested_name = default_output_filename(&process);
         self.capture_path_dialog_pending = true;
@@ -1036,7 +1062,7 @@ impl Render for PlayerApp {
         } else {
             cx.theme().foreground
         };
-        let selected_capture_process_id = self.selected_capture_process_id;
+        let selected_capture_pid = self.selected_capture_pid;
         let selected_capture_process = self.selected_capture_process().cloned();
         let is_capture_recording = self.capture_session.is_some();
         let is_capture_dialog_pending = self.capture_path_dialog_pending;
@@ -1054,8 +1080,8 @@ impl Render for PlayerApp {
         };
         let capture_summary = selected_capture_process
             .as_ref()
-            .map(|process| process.display_label())
-            .unwrap_or_else(|| "No active app audio process selected".to_string());
+            .map(|process| format!("{} [{}]", process.display_label(), process.status_label()))
+            .unwrap_or_else(|| "No app selected".to_string());
 
         let play_pause_label = if matches!(self.ui.status, PlaybackStatus::Playing) {
             "Pause"
@@ -1220,9 +1246,13 @@ impl Render for PlayerApp {
                                                                 && selected_capture_process
                                                                     .is_none()),
                                                     )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.toggle_capture_recording(window, cx)
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.toggle_capture_recording(
+                                                                window, cx,
+                                                            )
+                                                        },
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -1237,62 +1267,57 @@ impl Render for PlayerApp {
                                             .w_full()
                                             .max_h(px(180.0))
                                             .overflow_y_scrollbar()
-                                            .child(
-                                                v_flex()
-                                                    .w_full()
-                                                    .gap_2()
-                                                    .children(if self.capture_processes.is_empty() {
-                                                        vec![
-                                                            div()
-                                                                .w_full()
-                                                                .py_2()
-                                                                .text_sm()
-                                                                .text_color(
-                                                                    cx.theme().muted_foreground,
-                                                                )
-                                                                .child(
-                                                                    "No running app is currently producing audio",
-                                                                )
-                                                                .into_any_element(),
-                                                        ]
-                                                    } else {
-                                                        self.capture_processes
-                                                            .iter()
-                                                            .map(|process| {
-                                                                let process_id =
-                                                                    process.audio_object_id;
-                                                                let button = Button::new((
-                                                                    "capture-process",
-                                                                    process_id,
-                                                                ))
-                                                                .label(process.display_label())
-                                                                .small()
-                                                                .w_full()
-                                                                .disabled(
-                                                                    is_capture_recording
-                                                                        || is_capture_dialog_pending,
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.select_capture_process(
-                                                                            process_id,
-                                                                            cx,
-                                                                        )
-                                                                    },
-                                                                ));
+                                            .child(v_flex().w_full().gap_2().children(
+                                                if self.capture_processes.is_empty() {
+                                                    vec![
+                                                        div()
+                                                            .w_full()
+                                                            .py_2()
+                                                            .text_sm()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("No running apps available")
+                                                            .into_any_element(),
+                                                    ]
+                                                } else {
+                                                    self.capture_processes
+                                                        .iter()
+                                                        .map(|process| {
+                                                            let pid = process.pid;
+                                                            let button_id = pid as usize;
+                                                            let label = format!(
+                                                                "{} [{}]",
+                                                                process.display_label(),
+                                                                process.status_label()
+                                                            );
+                                                            let button = Button::new((
+                                                                "capture-process",
+                                                                button_id,
+                                                            ))
+                                                            .label(label)
+                                                            .small()
+                                                            .w_full()
+                                                            .disabled(
+                                                                is_capture_recording
+                                                                    || is_capture_dialog_pending,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.select_capture_process(
+                                                                        pid, cx,
+                                                                    )
+                                                                },
+                                                            ));
 
-                                                                if selected_capture_process_id
-                                                                    == Some(process_id)
-                                                                {
-                                                                    button.primary()
-                                                                } else {
-                                                                    button.ghost()
-                                                                }
-                                                                .into_any_element()
-                                                            })
-                                                            .collect::<Vec<_>>()
-                                                    }),
-                                            ),
+                                                            if selected_capture_pid == Some(pid) {
+                                                                button.primary()
+                                                            } else {
+                                                                button.ghost()
+                                                            }
+                                                            .into_any_element()
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                },
+                                            )),
                                     )
                                     .when(!self.capture_status_text.is_empty(), |this| {
                                         this.child(

@@ -9,6 +9,11 @@ cpal = "0.17.3"
 gpui = "0.2.2"
 gpui-component = "0.5.1"
 objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSRunningApplication",
+    "NSWorkspace",
+    "libc",
+] }
 objc2-core-audio = "0.3.2"
 objc2-core-foundation = "0.3.2"
 objc2-foundation = { version = "0.3.2", features = [
