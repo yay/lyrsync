@@ -1,5 +1,8 @@
 use crate::{
     audio::{AudioEngine, RodioEngine},
+    capture::{
+        CapturableProcess, CaptureSession, default_output_filename, list_capturable_processes,
+    },
     lrc::{
         current_lyric_index, current_lyric_line, load_lrc_file, matching_lrc_path, write_lrc_file,
     },
@@ -7,20 +10,21 @@ use crate::{
 };
 use anyhow::Result;
 use gpui::{
-    App, AppContext as _, Application, AssetSource, Bounds, Context, Entity,
+    App, AppContext as _, Application, AssetSource, AsyncWindowContext, Bounds, Context, Entity,
     InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseUpEvent,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, SystemMenuType, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::FluentBuilder as _, px, relative, size,
-    svg,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, SystemMenuType,
+    VisualContext as _, WeakEntity, Window, WindowBounds, WindowOptions, actions, div,
+    prelude::FluentBuilder as _, px, relative, size, svg,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable, Root, StyledExt as _, TitleBar,
+    ActiveTheme as _, Disableable, Root, Sizable, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
+    scroll::ScrollableElement,
     slider::{Slider, SliderEvent, SliderScale, SliderState},
     v_flex,
 };
-use rfd::FileDialog;
+use rfd::AsyncFileDialog;
 use std::{
     borrow::Cow,
     fs,
@@ -67,7 +71,7 @@ pub fn run() {
             ],
         }]);
 
-        let bounds = Bounds::centered(None, size(px(760.0), px(480.0)), cx);
+        let bounds = Bounds::centered(None, size(px(860.0), px(680.0)), cx);
         let mut titlebar = TitleBar::title_bar_options();
         titlebar.title = Some("lyrsync".into());
         cx.open_window(
@@ -89,6 +93,12 @@ pub fn run() {
 
 pub struct PlayerApp {
     audio: Option<Box<dyn AudioEngine>>,
+    capture_processes: Vec<CapturableProcess>,
+    selected_capture_process_id: Option<u32>,
+    capture_session: Option<CaptureSession>,
+    capture_status_text: String,
+    open_file_dialog_pending: bool,
+    capture_path_dialog_pending: bool,
     ui: UiState,
     progress_slider: Entity<SliderState>,
     retime_slider: Entity<SliderState>,
@@ -140,6 +150,12 @@ impl PlayerApp {
 
         let mut this = Self {
             audio: None,
+            capture_processes: Vec::new(),
+            selected_capture_process_id: None,
+            capture_session: None,
+            capture_status_text: String::new(),
+            open_file_dialog_pending: false,
+            capture_path_dialog_pending: false,
             ui: UiState::default(),
             progress_slider: progress_slider.clone(),
             retime_slider: retime_slider.clone(),
@@ -200,6 +216,7 @@ impl PlayerApp {
         );
         this._subscriptions.push(volume_slider_subscription);
         this.update_volume_slider(window, cx);
+        this.refresh_capture_processes(cx);
 
         this
     }
@@ -278,13 +295,41 @@ impl PlayerApp {
     }
 
     fn pick_and_load_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let file = FileDialog::new()
-            .add_filter("M4A Audio", &["m4a"])
-            .pick_file();
-
-        if let Some(path) = file {
-            self.load_track(path, window, cx);
+        if self.open_file_dialog_pending {
+            return;
         }
+
+        self.open_file_dialog_pending = true;
+        cx.notify();
+
+        cx.spawn_in(
+            window,
+            |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
+                let mut cx = cx.clone();
+
+                async move {
+                    let file = AsyncFileDialog::new()
+                        .add_filter("M4A Audio", &["m4a"])
+                        .pick_file()
+                        .await;
+
+                    let Some(this) = this.upgrade() else {
+                        return;
+                    };
+
+                    let _ = cx.update_window_entity(&this, move |this, window, cx| {
+                        this.open_file_dialog_pending = false;
+
+                        if let Some(file) = file {
+                            this.load_track(file.path().to_path_buf(), window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        )
+        .detach();
     }
 
     fn load_track(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -372,6 +417,147 @@ impl PlayerApp {
                 self.status_text = format!("LRC parse failed: {err}");
             }
         }
+    }
+
+    fn refresh_capture_processes(&mut self, cx: &mut Context<Self>) {
+        match list_capturable_processes() {
+            Ok(processes) => {
+                self.capture_processes = processes;
+                let still_selected = self
+                    .selected_capture_process_id
+                    .and_then(|id| {
+                        self.capture_processes
+                            .iter()
+                            .find(|process| process.audio_object_id == id)
+                    })
+                    .map(|process| process.audio_object_id);
+                self.selected_capture_process_id = still_selected.or_else(|| {
+                    self.capture_processes
+                        .first()
+                        .map(|process| process.audio_object_id)
+                });
+                self.capture_status_text.clear();
+            }
+            Err(err) => {
+                self.capture_processes.clear();
+                self.selected_capture_process_id = None;
+                self.capture_status_text = format!("Capture process list failed: {err}");
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn select_capture_process(&mut self, process_id: u32, cx: &mut Context<Self>) {
+        self.selected_capture_process_id = Some(process_id);
+        self.capture_status_text.clear();
+        cx.notify();
+    }
+
+    fn selected_capture_process(&self) -> Option<&CapturableProcess> {
+        let selected_id = self.selected_capture_process_id?;
+        self.capture_processes
+            .iter()
+            .find(|process| process.audio_object_id == selected_id)
+    }
+
+    fn toggle_capture_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capture_session.is_some() {
+            self.stop_capture_recording(cx);
+        } else {
+            self.start_capture_recording(window, cx);
+        }
+    }
+
+    fn start_capture_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capture_path_dialog_pending {
+            return;
+        }
+
+        let Some(process) = self.selected_capture_process().cloned() else {
+            self.capture_status_text = "Select an app with active audio output first".to_string();
+            cx.notify();
+            return;
+        };
+
+        let suggested_name = default_output_filename(&process);
+        self.capture_path_dialog_pending = true;
+        cx.notify();
+
+        cx.spawn_in(
+            window,
+            move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
+                let mut cx = cx.clone();
+
+                async move {
+                    let output_path = AsyncFileDialog::new()
+                        .add_filter("WAV Audio", &["wav"])
+                        .set_file_name(&suggested_name)
+                        .save_file()
+                        .await;
+
+                    let Some(this) = this.upgrade() else {
+                        return;
+                    };
+
+                    let _ = cx.update_window_entity(&this, move |this, _window, cx| {
+                        this.capture_path_dialog_pending = false;
+
+                        if let Some(output_path) = output_path {
+                            this.finish_start_capture_recording(
+                                process,
+                                output_path.path().to_path_buf(),
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn finish_start_capture_recording(
+        &mut self,
+        process: CapturableProcess,
+        output_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        match CaptureSession::start(&process, output_path.clone()) {
+            Ok(session) => {
+                self.capture_session = Some(session);
+                self.capture_status_text =
+                    format!("Recording {} to {}", process.name, output_path.display());
+            }
+            Err(err) => {
+                self.capture_status_text = format!("Capture start failed: {err}");
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn stop_capture_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(mut session) = self.capture_session.take() else {
+            return;
+        };
+
+        let output_path = session.output_path().to_path_buf();
+        match session.stop() {
+            Ok(()) => {
+                self.capture_status_text = format!("Saved recording to {}", output_path.display());
+            }
+            Err(err) => {
+                self.capture_status_text = format!(
+                    "Capture finalization failed for {}: {err}",
+                    output_path.display()
+                );
+            }
+        }
+
+        cx.notify();
     }
 
     fn on_slider_event(
@@ -850,6 +1036,26 @@ impl Render for PlayerApp {
         } else {
             cx.theme().foreground
         };
+        let selected_capture_process_id = self.selected_capture_process_id;
+        let selected_capture_process = self.selected_capture_process().cloned();
+        let is_capture_recording = self.capture_session.is_some();
+        let is_capture_dialog_pending = self.capture_path_dialog_pending;
+        let capture_button_label = if is_capture_recording {
+            "Stop Recording"
+        } else if is_capture_dialog_pending {
+            "Choose Output..."
+        } else {
+            "Record App to WAV"
+        };
+        let open_button_label = if self.open_file_dialog_pending {
+            "Opening..."
+        } else {
+            "Open"
+        };
+        let capture_summary = selected_capture_process
+            .as_ref()
+            .map(|process| process.display_label())
+            .unwrap_or_else(|| "No active app audio process selected".to_string());
 
         let play_pause_label = if matches!(self.ui.status, PlaybackStatus::Playing) {
             "Pause"
@@ -893,7 +1099,8 @@ impl Render for PlayerApp {
                             Button::new("open-file-titlebar")
                                 .ghost()
                                 .compact()
-                                .label("Open")
+                                .label(open_button_label)
+                                .disabled(self.open_file_dialog_pending)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.pick_and_load_file(window, cx)
                                 })),
@@ -964,6 +1171,138 @@ impl Render for PlayerApp {
                                             .disabled(!can_adjust_volume)
                                             .w(px(120.0)),
                                     ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .child("App Capture"),
+                                            )
+                                            .child(
+                                                Button::new("refresh-capture-apps")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Refresh")
+                                                    .disabled(
+                                                        is_capture_recording
+                                                            || is_capture_dialog_pending,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_capture_processes(cx)
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("toggle-capture-recording")
+                                                    .small()
+                                                    .label(capture_button_label)
+                                                    .disabled(
+                                                        is_capture_dialog_pending
+                                                            || (!is_capture_recording
+                                                                && selected_capture_process
+                                                                    .is_none()),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.toggle_capture_recording(window, cx)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(capture_summary),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_h(px(180.0))
+                                            .overflow_y_scrollbar()
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .children(if self.capture_processes.is_empty() {
+                                                        vec![
+                                                            div()
+                                                                .w_full()
+                                                                .py_2()
+                                                                .text_sm()
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(
+                                                                    "No running app is currently producing audio",
+                                                                )
+                                                                .into_any_element(),
+                                                        ]
+                                                    } else {
+                                                        self.capture_processes
+                                                            .iter()
+                                                            .map(|process| {
+                                                                let process_id =
+                                                                    process.audio_object_id;
+                                                                let button = Button::new((
+                                                                    "capture-process",
+                                                                    process_id,
+                                                                ))
+                                                                .label(process.display_label())
+                                                                .small()
+                                                                .w_full()
+                                                                .disabled(
+                                                                    is_capture_recording
+                                                                        || is_capture_dialog_pending,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.select_capture_process(
+                                                                            process_id,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                ));
+
+                                                                if selected_capture_process_id
+                                                                    == Some(process_id)
+                                                                {
+                                                                    button.primary()
+                                                                } else {
+                                                                    button.ghost()
+                                                                }
+                                                                .into_any_element()
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                    }),
+                                            ),
+                                    )
+                                    .when(!self.capture_status_text.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .w_full()
+                                                .text_sm()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(self.capture_status_text.clone()),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
