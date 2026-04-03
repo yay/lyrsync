@@ -1627,6 +1627,7 @@ impl Render for PlayerApp {
                                             )
                                             .child(
                                                 Button::new("toggle-capture-recording")
+                                                    .ghost()
                                                     .small()
                                                     .label(capture_button_label)
                                                     .disabled(
