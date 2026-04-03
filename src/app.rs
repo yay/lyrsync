@@ -20,8 +20,8 @@ use gpui_component::{
     ActiveTheme as _, Disableable, Root, Sizable, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
-    scroll::ScrollableElement,
     slider::{Slider, SliderEvent, SliderScale, SliderState},
+    table::{Column, Table, TableDelegate, TableEvent, TableState},
     v_flex,
 };
 use rfd::AsyncFileDialog;
@@ -54,6 +54,85 @@ impl AssetSource for Assets {
 
     fn list(&self, _: &str) -> Result<Vec<SharedString>> {
         Ok(vec![])
+    }
+}
+
+struct CaptureTableDelegate {
+    columns: Vec<Column>,
+    processes: Vec<CapturableProcess>,
+}
+
+impl CaptureTableDelegate {
+    fn new() -> Self {
+        Self {
+            columns: vec![
+                Column::new("name", "App Name").width(220.),
+                Column::new("bundle_id", "Bundle ID").width(320.),
+                Column::new("pid", "PID").width(90.),
+                Column::new("status", "Status").width(120.),
+            ],
+            processes: Vec::new(),
+        }
+    }
+
+    fn set_processes(&mut self, processes: Vec<CapturableProcess>) {
+        self.processes = processes;
+    }
+
+    fn row_index_for_pid(&self, pid: i32) -> Option<usize> {
+        self.processes.iter().position(|process| process.pid == pid)
+    }
+}
+
+impl TableDelegate for CaptureTableDelegate {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.processes.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> &Column {
+        &self.columns[col_ix]
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let process = &self.processes[row_ix];
+        let value = match self.columns[col_ix].key.as_ref() {
+            "name" => process.name.clone(),
+            "bundle_id" => process.bundle_id.clone().unwrap_or_else(|| "-".to_string()),
+            "pid" => process.pid.to_string(),
+            "status" => process.status_label().to_string(),
+            _ => String::new(),
+        };
+
+        div()
+            .size_full()
+            .text_left()
+            .whitespace_nowrap()
+            .truncate()
+            .child(value)
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(cx.theme().muted_foreground)
+            .child("No running apps available")
     }
 }
 
@@ -93,6 +172,7 @@ pub fn run() {
 
 pub struct PlayerApp {
     audio: Option<Box<dyn AudioEngine>>,
+    capture_table: Entity<TableState<CaptureTableDelegate>>,
     capture_processes: Vec<CapturableProcess>,
     selected_capture_pid: Option<i32>,
     capture_session: Option<CaptureSession>,
@@ -147,9 +227,17 @@ impl PlayerApp {
                 .scale(SliderScale::Logarithmic)
                 .default_value(MAX_VOLUME)
         });
+        let capture_table = cx.new(|cx| {
+            TableState::new(CaptureTableDelegate::new(), window, cx)
+                .loop_selection(false)
+                .col_selectable(false)
+                .col_movable(false)
+                .sortable(false)
+        });
 
         let mut this = Self {
             audio: None,
+            capture_table: capture_table.clone(),
             capture_processes: Vec::new(),
             selected_capture_pid: None,
             capture_session: None,
@@ -215,6 +303,16 @@ impl PlayerApp {
             },
         );
         this._subscriptions.push(volume_slider_subscription);
+        let capture_table_subscription = cx.subscribe_in(
+            &capture_table,
+            window,
+            |this, _, event: &TableEvent, _, cx| {
+                if let TableEvent::SelectRow(row_ix) = event {
+                    this.select_capture_process_at_row(*row_ix, cx);
+                }
+            },
+        );
+        this._subscriptions.push(capture_table_subscription);
         this.update_volume_slider(window, cx);
         this.refresh_capture_processes(cx);
 
@@ -419,7 +517,7 @@ impl PlayerApp {
         }
     }
 
-    fn reload_capture_processes(&mut self) -> Result<()> {
+    fn reload_capture_processes(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let processes = list_capturable_processes()?;
         self.capture_processes = processes;
         let still_selected = self
@@ -433,14 +531,33 @@ impl PlayerApp {
         self.selected_capture_pid =
             still_selected.or_else(|| self.capture_processes.first().map(|process| process.pid));
         self.capture_status_text.clear();
+        self.sync_capture_table(cx);
         Ok(())
     }
 
+    fn sync_capture_table(&mut self, cx: &mut Context<Self>) {
+        let processes = self.capture_processes.clone();
+        let selected_pid = self.selected_capture_pid;
+        let _ = self.capture_table.update(cx, |table, cx| {
+            table.delegate_mut().set_processes(processes);
+            table.refresh(cx);
+
+            if let Some(row_ix) =
+                selected_pid.and_then(|pid| table.delegate().row_index_for_pid(pid))
+            {
+                table.set_selected_row(row_ix, cx);
+            } else {
+                table.clear_selection(cx);
+            }
+        });
+    }
+
     fn refresh_capture_processes(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = self.reload_capture_processes() {
+        if let Err(err) = self.reload_capture_processes(cx) {
             self.capture_processes.clear();
             self.selected_capture_pid = None;
             self.capture_status_text = format!("Capture process list failed: {err}");
+            self.sync_capture_table(cx);
         }
 
         cx.notify();
@@ -450,6 +567,12 @@ impl PlayerApp {
         self.selected_capture_pid = Some(pid);
         self.capture_status_text.clear();
         cx.notify();
+    }
+
+    fn select_capture_process_at_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        if let Some(process) = self.capture_processes.get(row_ix) {
+            self.select_capture_process(process.pid, cx);
+        }
     }
 
     fn selected_capture_process(&self) -> Option<&CapturableProcess> {
@@ -478,10 +601,11 @@ impl PlayerApp {
             return;
         };
 
-        if let Err(err) = self.reload_capture_processes() {
+        if let Err(err) = self.reload_capture_processes(cx) {
             self.capture_processes.clear();
             self.selected_capture_pid = None;
             self.capture_status_text = format!("Capture process list failed: {err}");
+            self.sync_capture_table(cx);
             cx.notify();
             return;
         }
@@ -1062,7 +1186,6 @@ impl Render for PlayerApp {
         } else {
             cx.theme().foreground
         };
-        let selected_capture_pid = self.selected_capture_pid;
         let selected_capture_process = self.selected_capture_process().cloned();
         let is_capture_recording = self.capture_session.is_some();
         let is_capture_dialog_pending = self.capture_path_dialog_pending;
@@ -1263,61 +1386,12 @@ impl Render for PlayerApp {
                                             .child(capture_summary),
                                     )
                                     .child(
-                                        div()
-                                            .w_full()
-                                            .max_h(px(180.0))
-                                            .overflow_y_scrollbar()
-                                            .child(v_flex().w_full().gap_2().children(
-                                                if self.capture_processes.is_empty() {
-                                                    vec![
-                                                        div()
-                                                            .w_full()
-                                                            .py_2()
-                                                            .text_sm()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child("No running apps available")
-                                                            .into_any_element(),
-                                                    ]
-                                                } else {
-                                                    self.capture_processes
-                                                        .iter()
-                                                        .map(|process| {
-                                                            let pid = process.pid;
-                                                            let button_id = pid as usize;
-                                                            let label = format!(
-                                                                "{} [{}]",
-                                                                process.display_label(),
-                                                                process.status_label()
-                                                            );
-                                                            let button = Button::new((
-                                                                "capture-process",
-                                                                button_id,
-                                                            ))
-                                                            .label(label)
-                                                            .small()
-                                                            .w_full()
-                                                            .disabled(
-                                                                is_capture_recording
-                                                                    || is_capture_dialog_pending,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.select_capture_process(
-                                                                        pid, cx,
-                                                                    )
-                                                                },
-                                                            ));
-
-                                                            if selected_capture_pid == Some(pid) {
-                                                                button.primary()
-                                                            } else {
-                                                                button.ghost()
-                                                            }
-                                                            .into_any_element()
-                                                        })
-                                                        .collect::<Vec<_>>()
-                                                },
-                                            )),
+                                        div().w_full().h(px(180.0)).child(
+                                            Table::new(&self.capture_table)
+                                                .small()
+                                                .stripe(true)
+                                                .scrollbar_visible(true, true),
+                                        ),
                                     )
                                     .when(!self.capture_status_text.is_empty(), |this| {
                                         this.child(
