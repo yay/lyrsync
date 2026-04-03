@@ -1626,7 +1626,7 @@ impl Render for PlayerApp {
                                                     .flex_1()
                                                     .text_sm()
                                                     .font_semibold()
-                                                    .child("App Capture"),
+                                                    .child("App Audio Capture"),
                                             )
                                             .child(
                                                 Button::new("refresh-capture-apps")
