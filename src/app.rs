@@ -12,22 +12,24 @@ use anyhow::Result;
 use gpui::{
     App, AppContext as _, Application, AssetSource, AsyncWindowContext, Bounds, Context, Entity,
     InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseUpEvent,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, SystemMenuType,
-    VisualContext as _, WeakEntity, Window, WindowBounds, WindowOptions, actions, div,
-    prelude::FluentBuilder as _, px, relative, size, svg,
+    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, SystemMenuType, VisualContext as _, WeakEntity, Window, WindowBounds,
+    WindowOptions, actions, div, prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable, Root, Sizable, StyledExt as _, TitleBar,
+    ActiveTheme as _, Disableable, Icon, IconName, IconNamed, Root, Sizable, StyledExt as _,
+    TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
+    input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderScale, SliderState},
-    table::{Column, Table, TableDelegate, TableEvent, TableState},
+    table::{Column, ColumnSort, Table, TableDelegate, TableEvent, TableState},
     v_flex,
 };
 use rfd::AsyncFileDialog;
 use std::{
     borrow::Cow,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -41,7 +43,8 @@ const MIN_LOG_VOLUME: f32 = 0.005;
 const MAX_VOLUME: f32 = 1.0;
 // A fine step avoids a wide silent region near the left edge of the log slider.
 const VOLUME_STEP: f32 = 0.0001;
-const VOLUME_ICON_SVG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/volume.svg");
+const ASSETS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+const VOLUME_ICON_PATH: &str = "icons/volume-2.svg";
 
 actions!(lyrsync, [Quit]);
 
@@ -49,7 +52,18 @@ struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        fs::read(path).map(Cow::Owned).map(Some).map_err(Into::into)
+        let path = Path::new(path);
+        let resolved_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            Path::new(ASSETS_DIR).join(path)
+        };
+
+        match fs::read(resolved_path) {
+            Ok(bytes) => Ok(Some(Cow::Owned(bytes))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn list(&self, _: &str) -> Result<Vec<SharedString>> {
@@ -57,30 +71,151 @@ impl AssetSource for Assets {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AppIconName {
+    Volume2,
+}
+
+impl IconNamed for AppIconName {
+    fn path(self) -> SharedString {
+        match self {
+            Self::Volume2 => VOLUME_ICON_PATH.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureSortField {
+    Name,
+    BundleId,
+    Pid,
+    Status,
+}
+
+impl CaptureSortField {
+    fn from_column_key(key: &str) -> Option<Self> {
+        match key {
+            "name" => Some(Self::Name),
+            "bundle_id" => Some(Self::BundleId),
+            "pid" => Some(Self::Pid),
+            "status" => Some(Self::Status),
+            _ => None,
+        }
+    }
+}
+
 struct CaptureTableDelegate {
     columns: Vec<Column>,
-    processes: Vec<CapturableProcess>,
+    all_processes: Vec<CapturableProcess>,
+    visible_processes: Vec<CapturableProcess>,
+    filter_query: String,
+    sort_field: Option<CaptureSortField>,
+    sort_order: ColumnSort,
 }
 
 impl CaptureTableDelegate {
     fn new() -> Self {
         Self {
             columns: vec![
-                Column::new("name", "App Name").width(220.),
-                Column::new("bundle_id", "Bundle ID").width(320.),
-                Column::new("pid", "PID").width(90.),
-                Column::new("status", "Status").width(120.),
+                Column::new("name", "App Name").width(220.).sortable(),
+                Column::new("bundle_id", "Bundle ID").width(320.).sortable(),
+                Column::new("pid", "PID").width(90.).sortable(),
+                Column::new("status", "Status").width(120.).sortable(),
             ],
-            processes: Vec::new(),
+            all_processes: Vec::new(),
+            visible_processes: Vec::new(),
+            filter_query: String::new(),
+            sort_field: None,
+            sort_order: ColumnSort::Default,
         }
     }
 
     fn set_processes(&mut self, processes: Vec<CapturableProcess>) {
-        self.processes = processes;
+        self.all_processes = processes;
+        self.apply_view();
+    }
+
+    fn set_filter_query(&mut self, filter_query: String) {
+        self.filter_query = filter_query;
+        self.apply_view();
+    }
+
+    fn set_column_widths(&mut self, widths: &[Pixels]) {
+        for (column, width) in self.columns.iter_mut().zip(widths.iter().copied()) {
+            column.width = width;
+        }
+    }
+
+    fn column_sort(&self, col_ix: usize) -> Option<ColumnSort> {
+        self.columns.get(col_ix).and_then(|column| column.sort)
+    }
+
+    fn cycle_sort(sort: ColumnSort) -> ColumnSort {
+        match sort {
+            ColumnSort::Ascending => ColumnSort::Default,
+            ColumnSort::Descending => ColumnSort::Ascending,
+            ColumnSort::Default => ColumnSort::Descending,
+        }
     }
 
     fn row_index_for_pid(&self, pid: i32) -> Option<usize> {
-        self.processes.iter().position(|process| process.pid == pid)
+        self.visible_processes
+            .iter()
+            .position(|process| process.pid == pid)
+    }
+
+    fn process_at_row(&self, row_ix: usize) -> Option<&CapturableProcess> {
+        self.visible_processes.get(row_ix)
+    }
+
+    fn apply_view(&mut self) {
+        let filter_query = self.filter_query.trim().to_lowercase();
+        self.visible_processes = self
+            .all_processes
+            .iter()
+            .filter(|process| {
+                filter_query.is_empty() || process.name.to_lowercase().contains(&filter_query)
+            })
+            .cloned()
+            .collect();
+
+        if let Some(sort_field) = self.sort_field {
+            let sort_order = self.sort_order;
+            self.visible_processes.sort_by(|left, right| {
+                let cmp = match sort_field {
+                    CaptureSortField::Name => left
+                        .name
+                        .to_lowercase()
+                        .cmp(&right.name.to_lowercase())
+                        .then_with(|| left.pid.cmp(&right.pid)),
+                    CaptureSortField::BundleId => left
+                        .bundle_id
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .cmp(
+                            &right
+                                .bundle_id
+                                .as_deref()
+                                .unwrap_or_default()
+                                .to_lowercase(),
+                        )
+                        .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+                        .then_with(|| left.pid.cmp(&right.pid)),
+                    CaptureSortField::Pid => left.pid.cmp(&right.pid),
+                    CaptureSortField::Status => left
+                        .status_label()
+                        .cmp(right.status_label())
+                        .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+                        .then_with(|| left.pid.cmp(&right.pid)),
+                };
+
+                match sort_order {
+                    ColumnSort::Descending => cmp.reverse(),
+                    _ => cmp,
+                }
+            });
+        }
     }
 }
 
@@ -90,11 +225,43 @@ impl TableDelegate for CaptureTableDelegate {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.processes.len()
+        self.visible_processes.len()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> &Column {
         &self.columns[col_ix]
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let column_name = self.columns[col_ix].name.clone();
+
+        div()
+            .id(("capture-sort-header", col_ix))
+            .size_full()
+            .flex()
+            .items_center()
+            .text_left()
+            .text_color(cx.theme().foreground)
+            .cursor_pointer()
+            .hover(|this| this.text_color(cx.theme().foreground))
+            .on_click(cx.listener(move |table, _, window, cx| {
+                let next_sort = table
+                    .delegate()
+                    .column_sort(col_ix)
+                    .map(CaptureTableDelegate::cycle_sort)
+                    .unwrap_or(ColumnSort::Descending);
+
+                table
+                    .delegate_mut()
+                    .perform_sort(col_ix, next_sort, window, cx);
+                table.refresh(cx);
+            }))
+            .child(column_name)
     }
 
     fn render_td(
@@ -104,7 +271,7 @@ impl TableDelegate for CaptureTableDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let process = &self.processes[row_ix];
+        let process = &self.visible_processes[row_ix];
         let value = match self.columns[col_ix].key.as_ref() {
             "name" => process.name.clone(),
             "bundle_id" => process.bundle_id.clone().unwrap_or_else(|| "-".to_string()),
@@ -133,6 +300,31 @@ impl TableDelegate for CaptureTableDelegate {
             .justify_center()
             .text_color(cx.theme().muted_foreground)
             .child("No running apps available")
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        for (ix, column) in self.columns.iter_mut().enumerate() {
+            if ix == col_ix {
+                column.sort = Some(sort);
+            } else if column.sort.is_some() {
+                column.sort = Some(ColumnSort::Default);
+            }
+        }
+
+        self.sort_field = match sort {
+            ColumnSort::Default => None,
+            ColumnSort::Ascending | ColumnSort::Descending => {
+                CaptureSortField::from_column_key(self.columns[col_ix].key.as_ref())
+            }
+        };
+        self.sort_order = sort;
+        self.apply_view();
     }
 }
 
@@ -172,6 +364,7 @@ pub fn run() {
 
 pub struct PlayerApp {
     audio: Option<Box<dyn AudioEngine>>,
+    capture_filter_input: Entity<InputState>,
     capture_table: Entity<TableState<CaptureTableDelegate>>,
     capture_processes: Vec<CapturableProcess>,
     selected_capture_pid: Option<i32>,
@@ -227,16 +420,19 @@ impl PlayerApp {
                 .scale(SliderScale::Logarithmic)
                 .default_value(MAX_VOLUME)
         });
+        let capture_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter by app name"));
         let capture_table = cx.new(|cx| {
             TableState::new(CaptureTableDelegate::new(), window, cx)
                 .loop_selection(false)
                 .col_selectable(false)
                 .col_movable(false)
-                .sortable(false)
+                .sortable(true)
         });
 
         let mut this = Self {
             audio: None,
+            capture_filter_input: capture_filter_input.clone(),
             capture_table: capture_table.clone(),
             capture_processes: Vec::new(),
             selected_capture_pid: None,
@@ -303,13 +499,29 @@ impl PlayerApp {
             },
         );
         this._subscriptions.push(volume_slider_subscription);
+        let capture_filter_subscription = cx.subscribe_in(
+            &capture_filter_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.apply_capture_filter(input.read(cx).value().to_string(), cx);
+                }
+            },
+        );
+        this._subscriptions.push(capture_filter_subscription);
         let capture_table_subscription = cx.subscribe_in(
             &capture_table,
             window,
-            |this, _, event: &TableEvent, _, cx| {
-                if let TableEvent::SelectRow(row_ix) = event {
+            |this, _, event: &TableEvent, _, cx| match event {
+                TableEvent::SelectRow(row_ix) => {
                     this.select_capture_process_at_row(*row_ix, cx);
                 }
+                TableEvent::ColumnWidthsChanged(widths) => {
+                    this.capture_table.update(cx, |table, _| {
+                        table.delegate_mut().set_column_widths(widths);
+                    });
+                }
+                _ => {}
             },
         );
         this._subscriptions.push(capture_table_subscription);
@@ -535,21 +747,41 @@ impl PlayerApp {
         Ok(())
     }
 
+    fn current_capture_filter_query(&self, cx: &App) -> String {
+        self.capture_filter_input.read(cx).value().to_string()
+    }
+
     fn sync_capture_table(&mut self, cx: &mut Context<Self>) {
         let processes = self.capture_processes.clone();
+        let filter_query = self.current_capture_filter_query(cx);
         let selected_pid = self.selected_capture_pid;
-        let _ = self.capture_table.update(cx, |table, cx| {
+        let selected_pid = self.capture_table.update(cx, |table, cx| {
             table.delegate_mut().set_processes(processes);
+            table.delegate_mut().set_filter_query(filter_query);
             table.refresh(cx);
 
-            if let Some(row_ix) =
-                selected_pid.and_then(|pid| table.delegate().row_index_for_pid(pid))
-            {
-                table.set_selected_row(row_ix, cx);
+            let selected_pid = selected_pid
+                .and_then(|pid| table.delegate().row_index_for_pid(pid).map(|_| pid))
+                .or_else(|| {
+                    table
+                        .delegate()
+                        .process_at_row(0)
+                        .map(|process| process.pid)
+                });
+
+            if let Some(selected_pid) = selected_pid {
+                if let Some(row_ix) = table.delegate().row_index_for_pid(selected_pid) {
+                    table.set_selected_row(row_ix, cx);
+                } else {
+                    table.clear_selection(cx);
+                }
             } else {
                 table.clear_selection(cx);
             }
+
+            selected_pid
         });
+        self.selected_capture_pid = selected_pid;
     }
 
     fn refresh_capture_processes(&mut self, cx: &mut Context<Self>) {
@@ -569,9 +801,23 @@ impl PlayerApp {
         cx.notify();
     }
 
+    fn apply_capture_filter(&mut self, _: String, cx: &mut Context<Self>) {
+        self.sync_capture_table(cx);
+        self.capture_status_text.clear();
+        cx.notify();
+    }
+
     fn select_capture_process_at_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
-        if let Some(process) = self.capture_processes.get(row_ix) {
-            self.select_capture_process(process.pid, cx);
+        let selected_pid = {
+            let table = self.capture_table.read(cx);
+            table
+                .delegate()
+                .process_at_row(row_ix)
+                .map(|process| process.pid)
+        };
+
+        if let Some(selected_pid) = selected_pid {
+            self.select_capture_process(selected_pid, cx);
         }
     }
 
@@ -580,6 +826,18 @@ impl PlayerApp {
         self.capture_processes
             .iter()
             .find(|process| process.pid == selected_pid)
+    }
+
+    fn sync_capture_selection_from_table(&mut self, cx: &mut Context<Self>) {
+        let selected_pid = {
+            let table = self.capture_table.read(cx);
+            table
+                .selected_row()
+                .and_then(|row_ix| table.delegate().process_at_row(row_ix))
+                .map(|process| process.pid)
+        };
+
+        self.selected_capture_pid = selected_pid;
     }
 
     fn toggle_capture_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1161,6 +1419,7 @@ impl PlayerApp {
 impl Render for PlayerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_playback_from_clock(window, cx);
+        self.sync_capture_selection_from_table(cx);
 
         let has_track = self.ui.track.is_some();
         let file_name = self
@@ -1309,8 +1568,7 @@ impl Render for PlayerApp {
                                     .gap_2()
                                     .child(
                                         div().flex_shrink_0().child(
-                                            svg()
-                                                .path(VOLUME_ICON_SVG)
+                                            Icon::new(AppIconName::Volume2)
                                                 .size_4()
                                                 .text_color(volume_icon_color),
                                         ),
@@ -1377,6 +1635,11 @@ impl Render for PlayerApp {
                                                         },
                                                     )),
                                             ),
+                                    )
+                                    .child(
+                                        Input::new(&self.capture_filter_input)
+                                            .small()
+                                            .prefix(IconName::Search),
                                     )
                                     .child(
                                         div()
