@@ -17,9 +17,9 @@ use gpui::{
     WindowOptions, actions, div, prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable, Icon, IconName, IconNamed, Root, Sizable, StyledExt as _, Theme,
-    TitleBar,
-    button::{Button, ButtonVariants},
+    ActiveTheme as _, Colorize as _, Disableable, Icon, IconName, IconNamed, Root, Sizable,
+    StyledExt as _, Theme, TitleBar,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderScale, SliderState},
@@ -1484,6 +1484,22 @@ impl Render for PlayerApp {
         } else {
             self.ui.current_lyric.clone()
         };
+        // The default ghost hover is too close to the secondary panel surface in dark mode.
+        let capture_action_button_style = ButtonCustomVariant::new(cx)
+            .color(cx.theme().transparent)
+            .foreground(cx.theme().secondary_foreground)
+            .border(cx.theme().transparent)
+            .shadow(false)
+            .hover(if cx.theme().mode.is_dark() {
+                cx.theme().secondary.lighten(0.3).opacity(0.95)
+            } else {
+                cx.theme().secondary.darken(0.1).opacity(0.8)
+            })
+            .active(if cx.theme().mode.is_dark() {
+                cx.theme().secondary.lighten(0.45).opacity(0.95)
+            } else {
+                cx.theme().secondary.darken(0.2).opacity(0.8)
+            });
 
         v_flex()
             .size_full()
@@ -1614,7 +1630,7 @@ impl Render for PlayerApp {
                                             )
                                             .child(
                                                 Button::new("refresh-capture-apps")
-                                                    .ghost()
+                                                    .custom(capture_action_button_style)
                                                     .small()
                                                     .label("Refresh")
                                                     .disabled(
@@ -1627,7 +1643,7 @@ impl Render for PlayerApp {
                                             )
                                             .child(
                                                 Button::new("toggle-capture-recording")
-                                                    .ghost()
+                                                    .custom(capture_action_button_style)
                                                     .small()
                                                     .label(capture_button_label)
                                                     .disabled(
