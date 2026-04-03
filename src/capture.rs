@@ -95,6 +95,8 @@ mod imp {
                 ));
             }
 
+            // Preserve the aggregate device's runtime channel count and sample rate
+            // instead of forcing a fixed export format here.
             let writer = AsyncWavWriter::create(
                 output_path.clone(),
                 WavSpec {
@@ -402,6 +404,7 @@ mod imp {
         T: Sample + cpal::SizedSample,
         i16: FromSample<T>,
     {
+        // WAV output is normalized to PCM 16-bit signed integer samples.
         let samples = data
             .as_slice::<T>()
             .context("cpal callback provided mismatched sample data")?
