@@ -17,7 +17,7 @@ use gpui::{
     WindowOptions, actions, div, prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable, Icon, IconName, IconNamed, Root, Sizable, StyledExt as _,
+    ActiveTheme as _, Disableable, Icon, IconName, IconNamed, Root, Sizable, StyledExt as _, Theme,
     TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
@@ -398,6 +398,9 @@ pub struct PlayerApp {
 
 impl PlayerApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Theme::sync_system_appearance(Some(window), cx);
+        Theme::sync_scrollbar_appearance(cx);
+
         let progress_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -525,6 +528,11 @@ impl PlayerApp {
             },
         );
         this._subscriptions.push(capture_table_subscription);
+        let appearance_subscription = cx.observe_window_appearance(window, |_, window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+            Theme::sync_scrollbar_appearance(cx);
+        });
+        this._subscriptions.push(appearance_subscription);
         this.update_volume_slider(window, cx);
         this.refresh_capture_processes(cx);
 
